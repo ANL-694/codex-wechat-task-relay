@@ -69,7 +69,7 @@ function main(argv = process.argv.slice(2)) {
         throw new Error(`没有找到项目「${args[0]}」。`);
       }
 
-      printTasks(store.listTasks(project?.id || null));
+      printTasks(store.listIncompleteThreadTasks(project?.id || null));
       return;
     }
 

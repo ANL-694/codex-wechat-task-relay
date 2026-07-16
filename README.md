@@ -26,6 +26,10 @@ Codex notify / Stop
   -> 微信最终摘要
 ```
 
+### Codex CLI 前提
+
+微信派发任务时，中继会在本机调用 `codex exec resume <线程 UUID>`。Windows 用户只需安装并登录 Codex Desktop，不需要再单独安装 Codex CLI：中继会自动定位 Desktop 安装附带的实际 `codex.exe`。如果 `npm run doctor` 提示找不到 CLI，请先打开或更新 Codex Desktop。
+
 Codex 的完成事件中包含 `last-assistant-message`，中继会把这段最终交付原文放在微信通知正文中。通知显示“已处理”，表示一次 Codex 回合已结束；是否真正业务成功仍以摘要和验证结果为准。中继会从本机 Codex 线程索引读取最新线程名字和原工作目录；可用 `线程名字：…` 将下一步关联到该线程。
 
 ## 通知范围

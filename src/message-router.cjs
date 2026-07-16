@@ -54,7 +54,7 @@ function handleIncomingText({ config, message, sessionIndexPath, sessionsDirecto
 
   if (taskListMatch) {
     if (!taskListMatch[1]) {
-      return { reply: formatTaskList(store.listTasks()) };
+      return { reply: formatTaskList(store.listIncompleteThreadTasks()) };
     }
 
     const matches = findThreadTargets(
@@ -69,7 +69,10 @@ function handleIncomingText({ config, message, sessionIndexPath, sessionsDirecto
     }
 
     return {
-      reply: formatTaskList(store.listTasks(matches[0].projectId), matches[0].projectName),
+      reply: formatTaskList(
+        store.listIncompleteThreadTasks(matches[0].projectId),
+        matches[0].projectName,
+      ),
     };
   }
 

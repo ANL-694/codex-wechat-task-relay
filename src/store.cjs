@@ -419,6 +419,33 @@ function createStore(databasePath = DATABASE_PATH) {
     return database.prepare('SELECT * FROM tasks ORDER BY task_id DESC LIMIT 50').all();
   }
 
+  function listIncompleteThreadTasks(projectId = null) {
+    if (projectId) {
+      return database
+        .prepare(`
+          SELECT *
+          FROM tasks
+          WHERE project_id = ?
+            AND status <> 'done'
+            AND ${EXECUTABLE_THREAD_TASK_SQL}
+          ORDER BY task_id DESC
+          LIMIT 50
+        `)
+        .all(projectId);
+    }
+
+    return database
+      .prepare(`
+        SELECT *
+        FROM tasks
+        WHERE status <> 'done'
+          AND ${EXECUTABLE_THREAD_TASK_SQL}
+        ORDER BY task_id DESC
+        LIMIT 50
+      `)
+      .all();
+  }
+
   function recoverExpiredTaskLeasesAt(timestamp) {
     return database
       .prepare(`
@@ -671,6 +698,7 @@ function createStore(databasePath = DATABASE_PATH) {
     getExecutorSnapshot,
     getQueueCounts,
     getTask,
+    listIncompleteThreadTasks,
     listQueuedCompletions,
     listTasks,
     listUnauthorizedUsers,

@@ -123,6 +123,63 @@ test('状态接口精确统计全部待推送摘要和待处理任务', () =>
     });
   }));
 
+test('任务列表隐藏已完成任务但保留历史记录', () =>
+  withStore((store) => {
+    const completedTask = store.createTask({
+      instruction: '已经执行完成',
+      projectId: 'thread:completed-thread',
+      projectName: '已完成线程',
+      sourceUserId: 'owner-1',
+      threadId: 'completed-thread',
+    });
+    const pendingTask = store.createTask({
+      instruction: '仍需继续处理',
+      projectId: 'thread:pending-thread',
+      projectName: '待处理线程',
+      sourceUserId: 'owner-1',
+      threadId: 'pending-thread',
+    });
+    store.markTaskDone(completedTask.task_id);
+
+    const result = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '/任务', userId: 'owner-1' },
+      store,
+    });
+
+    assert.equal(result.reply.includes(`T-${completedTask.task_id} ·`), false);
+    assert.match(result.reply, new RegExp(`T-${pendingTask.task_id} · 待处理线程 · pending`));
+    assert.equal(store.listTasks().length, 2);
+    assert.equal(store.getTask(completedTask.task_id).status, 'done');
+  }));
+
+test('任务列表忽略没有真实线程绑定的旧示例任务', () =>
+  withStore((store) => {
+    const legacyTask = store.createTask({
+      instruction: '旧版示例指令',
+      projectId: 'bds',
+      projectName: 'BDS',
+      sourceUserId: 'owner-1',
+    });
+    const threadTask = store.createTask({
+      instruction: '真实线程待处理指令',
+      projectId: 'thread:real-thread',
+      projectName: '真实对话',
+      sourceUserId: 'owner-1',
+      threadId: 'real-thread',
+    });
+
+    const result = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '/任务', userId: 'owner-1' },
+      store,
+    });
+
+    assert.equal(result.reply.includes(`T-${legacyTask.task_id} ·`), false);
+    assert.match(result.reply, new RegExp(`T-${threadTask.task_id} · 真实对话 · pending`));
+    assert.equal(store.listTasks().length, 2);
+  }));
+
 test('控制状态只暴露微信凭据和 owner 上下文状态', () => {
   const status = buildWeChatStatus({
     contextTokens: {

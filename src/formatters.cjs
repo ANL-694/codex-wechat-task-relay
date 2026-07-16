@@ -28,7 +28,7 @@ function formatCompletion(completion) {
 
 function formatTaskList(tasks, projectName = null) {
   if (tasks.length === 0) {
-    return projectName ? `${projectName} 暂无任务。` : '当前暂无已收录任务。';
+    return projectName ? `${projectName} 暂无待处理任务。` : '当前暂无待处理任务。';
   }
 
   const title = projectName ? `${projectName} 任务队列` : '全部任务队列';
