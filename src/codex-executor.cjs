@@ -69,12 +69,34 @@ function errorMessage(error, task) {
   return redactTaskInstruction(error instanceof Error ? error.message : error, task);
 }
 
+function taskExecutionMode(task) {
+  return String(task?.execution_mode || 'resume').trim().toLocaleLowerCase('en-US');
+}
+
 function validateExecutableTask(task) {
   const taskId = Number(task?.task_id);
   const threadId = String(task?.thread_id || '').trim();
   const projectId = String(task?.project_id || '').trim();
+  const executionMode = taskExecutionMode(task);
 
-  if (!Number.isInteger(taskId) || taskId <= 0 || !threadId || projectId !== `thread:${threadId}`) {
+  if (
+    executionMode === 'new' &&
+    Number.isInteger(taskId) &&
+    taskId > 0 &&
+    !threadId &&
+    projectId.startsWith('new:') &&
+    String(task?.cwd || '').trim()
+  ) {
+    return;
+  }
+
+  if (
+    executionMode !== 'resume' ||
+    !Number.isInteger(taskId) ||
+    taskId <= 0 ||
+    !threadId ||
+    projectId !== `thread:${threadId}`
+  ) {
     throw new CodexTaskExecutionError('任务缺少合法的 Codex 线程标识。', {
       code: 'INVALID_THREAD_TASK',
       retryable: false,
@@ -115,7 +137,10 @@ function requireSuccessfulResult(task, result) {
     });
   }
 
-  if (resultThreadId !== String(task.thread_id).trim()) {
+  if (
+    taskExecutionMode(task) !== 'new' &&
+    resultThreadId !== String(task.thread_id).trim()
+  ) {
     throw new CodexTaskExecutionError('Codex 返回了不匹配的线程标识。', {
       code: 'THREAD_ID_MISMATCH',
       retryable: false,
@@ -484,11 +509,34 @@ function createCodexExecutor(options = {}) {
         onChild: setActiveChild,
       });
       activeChild = null;
-      const lastMessage = requireSuccessfulResult(task, result);
-      let completion = await findHookCompletion(task);
+      let resultTask = task;
+      const resultThreadId = String(result?.threadId || '').trim();
+
+      if (taskExecutionMode(task) === 'new' && resultThreadId) {
+        if (typeof store.bindNewTaskToThread !== 'function') {
+          throw new CodexTaskExecutionError('任务库不支持绑定新 Codex 线程。', {
+            code: 'THREAD_BINDING_UNSUPPORTED',
+            retryable: false,
+          });
+        }
+
+        resultTask = store.bindNewTaskToThread(task.task_id, {
+          leaseOwner,
+          threadId: resultThreadId,
+        });
+
+        if (!resultTask) {
+          throw new CodexTaskExecutionError('无法将新任务绑定到 Codex 线程。', {
+            code: 'THREAD_BINDING_FAILED',
+          });
+        }
+      }
+
+      const lastMessage = requireSuccessfulResult(resultTask, result);
+      let completion = await findHookCompletion(resultTask);
 
       if (!completion) {
-        completion = recordSyntheticCompletion(task, result, lastMessage);
+        completion = recordSyntheticCompletion(resultTask, result, lastMessage);
       }
 
       const done = store.markTaskDone(task.task_id, {
@@ -638,5 +686,6 @@ module.exports = {
   createSyntheticTurnId,
   isRetryableError,
   requireSuccessfulResult,
+  taskExecutionMode,
   validateExecutableTask,
 };

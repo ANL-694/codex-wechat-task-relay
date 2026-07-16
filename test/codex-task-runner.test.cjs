@@ -12,6 +12,7 @@ const {
   normalizeCandidate,
 } = require('../src/codex-locator.cjs');
 const {
+  buildCodexNewArguments,
   buildCodexResumeArguments,
   createExecutorPrompt,
   parseCodexJsonLine,
@@ -44,17 +45,35 @@ test('Codex 定位器忽略空路径和目录，只返回真实可执行文件',
 
 test('Codex resume 参数使用任务 UUID 且不绕过安全配置', () => {
   const argumentsToPass = buildCodexResumeArguments({
-    lastMessagePath: 'E:\\temp\\last.txt',
+    lastMessagePath: 'E:\\tmp\\last.txt',
     threadId: '11111111-1111-4111-8111-111111111111',
-    workingDirectory: 'E:\\workspace\\sample-api',
+    workingDirectory: 'E:\\workweb',
   });
 
-  assert.deepEqual(argumentsToPass.slice(0, 3), ['exec', '-C', 'E:\\workspace\\sample-api']);
+  assert.deepEqual(argumentsToPass.slice(0, 3), ['exec', '-C', 'E:\\workweb']);
   assert.ok(argumentsToPass.includes('--json'));
   assert.ok(argumentsToPass.includes('--output-last-message'));
   assert.ok(argumentsToPass.includes('11111111-1111-4111-8111-111111111111'));
   assert.equal(argumentsToPass.at(-1), '-');
   assert.ok(!argumentsToPass.includes('查看当前版本'));
+  assert.ok(!argumentsToPass.includes('--dangerously-bypass-approvals-and-sandbox'));
+});
+
+test('Codex 新任务参数创建持久会话且不使用 resume 或危险开关', () => {
+  const argumentsToPass = buildCodexNewArguments({
+    lastMessagePath: 'E:\\tmp\\last.txt',
+    workingDirectory: 'E:\\Codex临时任务\\task-1',
+  });
+
+  assert.deepEqual(argumentsToPass.slice(0, 3), [
+    'exec',
+    '-C',
+    'E:\\Codex临时任务\\task-1',
+  ]);
+  assert.equal(argumentsToPass.at(-1), '-');
+  assert.ok(argumentsToPass.includes('--json'));
+  assert.ok(!argumentsToPass.includes('resume'));
+  assert.ok(!argumentsToPass.includes('--ephemeral'));
   assert.ok(!argumentsToPass.includes('--dangerously-bypass-approvals-and-sandbox'));
 });
 
@@ -141,6 +160,60 @@ test('单任务运行器保存事件并读取 output-last-message', async () => 
     assert.equal(result.lastMessage, '文件答复');
     assert.match(fs.readFileSync(result.stdoutPath, 'utf8'), /turn.completed/);
     assert.match(fs.readFileSync(result.stderrPath, 'utf8'), /warning/);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('新任务运行器不传 resume 并返回新线程标识', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-new-task-runner-'));
+  const child = new EventEmitter();
+  child.pid = 22345;
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+
+  try {
+    const resultPromise = runCodexTask(
+      {
+        attempt_count: 1,
+        cwd: temporaryDirectory,
+        execution_mode: 'new',
+        instruction: '先调研可行性',
+        task_id: 9,
+        thread_id: null,
+      },
+      {
+        codexPath: 'codex-test.exe',
+        outputRoot: temporaryDirectory,
+        spawn(executable, argumentsToPass) {
+          const outputIndex = argumentsToPass.indexOf('--output-last-message');
+          const lastMessagePath = argumentsToPass[outputIndex + 1];
+
+          process.nextTick(() => {
+            child.stdout.write(
+              '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}\n',
+            );
+            child.stdout.write('{"type":"turn.completed"}\n');
+            fs.writeFileSync(lastMessagePath, '新任务已完成\n', 'utf8');
+            child.stdout.end();
+            child.stderr.end();
+            child.emit('close', 0, null);
+          });
+
+          assert.equal(executable, 'codex-test.exe');
+          assert.ok(!argumentsToPass.includes('resume'));
+          assert.ok(!argumentsToPass.includes('--ephemeral'));
+          return child;
+        },
+      },
+    );
+    const result = await resultPromise;
+
+    assert.equal(result.completed, true);
+    assert.equal(result.lastMessage, '新任务已完成');
+    assert.equal(result.threadId, '11111111-1111-4111-8111-111111111111');
   } finally {
     fs.rmSync(temporaryDirectory, { force: true, recursive: true });
   }

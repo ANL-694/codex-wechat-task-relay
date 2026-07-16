@@ -9,7 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { handleIncomingText } = require('../src/message-router.cjs');
 const { createStore } = require('../src/store.cjs');
 
-const THREAD_A = '11111111-1111-4111-8111-111111111111';
+const THREAD_A = '33333333-3333-4333-8333-333333333333';
 const THREAD_B = '22222222-2222-4222-8222-222222222222';
 
 function createTemporaryDirectory() {
@@ -65,9 +65,9 @@ function createLegacyDatabase(databasePath) {
     .run(
       THREAD_A,
       'legacy-turn',
-      'E:\\workspace\\sample-api',
+      'E:\\workweb\\anl-api',
       `thread:${THREAD_A}`,
-      '示例 API',
+      'anl api',
       '旧完成摘要',
       '2026-07-16T00:00:00.000Z',
     );
@@ -80,7 +80,7 @@ function createLegacyDatabase(databasePath) {
     `)
     .run(
       `thread:${THREAD_A}`,
-      '示例 API',
+      'anl api',
       completion.lastInsertRowid,
       '查看当前版本',
       'owner-1',
@@ -92,7 +92,7 @@ function createLegacyDatabase(databasePath) {
         project_id, project_name, completion_id, instruction, source_user_id, created_at
       ) VALUES (?, ?, NULL, ?, ?, ?)
     `)
-    .run('legacy-project', '旧项目', '旧项目任务', 'owner-1', '2026-07-16T00:02:00.000Z');
+    .run('bds', 'BDS', '旧项目任务', 'owner-1', '2026-07-16T00:02:00.000Z');
   database.close();
 }
 
@@ -100,17 +100,17 @@ function createThreadTask(store, overrides = {}) {
   const threadId = overrides.threadId || THREAD_A;
 
   return store.createTask({
-    cwd: 'E:\\workspace\\sample-api',
+    cwd: 'E:\\workweb\\anl-api',
     instruction: '查看当前版本',
     projectId: `thread:${threadId}`,
-    projectName: '示例 API',
+    projectName: 'anl api',
     sourceUserId: 'owner-1',
     threadId,
     ...overrides,
   });
 }
 
-test('旧库迁移回填线程与目录并忽略旧项目任务', () => {
+test('旧库迁移回填线程与目录并忽略旧 BDS 项目任务', () => {
   const temporaryDirectory = createTemporaryDirectory();
   const databasePath = path.join(temporaryDirectory, 'relay.sqlite');
   createLegacyDatabase(databasePath);
@@ -119,13 +119,15 @@ test('旧库迁移回填线程与目录并忽略旧项目任务', () => {
   try {
     const tasks = store.listTasks();
     const threadTask = tasks.find((task) => task.project_id.startsWith('thread:'));
-    const legacyProjectTask = tasks.find((task) => task.project_id === 'legacy-project');
+    const legacyProjectTask = tasks.find((task) => task.project_id === 'bds');
 
     assert.equal(threadTask.thread_id, THREAD_A);
-    assert.equal(threadTask.cwd, 'E:\\workspace\\sample-api');
+    assert.equal(threadTask.cwd, 'E:\\workweb\\anl-api');
+    assert.equal(threadTask.execution_mode, 'resume');
     assert.equal(threadTask.attempt_count, 0);
     assert.equal(threadTask.lease_owner, null);
     assert.equal(legacyProjectTask.thread_id, null);
+    assert.equal(legacyProjectTask.execution_mode, 'resume');
     assert.equal(store.getQueueCounts().pendingTasks, 1);
 
     const claimed = store.claimNextExecutableTask({
@@ -145,6 +147,74 @@ test('旧库迁移回填线程与目录并忽略旧项目任务', () => {
       }),
       null,
     );
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('新任务可领取并在返回线程后原子绑定为后续 resume 任务', () => {
+  const temporaryDirectory = createTemporaryDirectory();
+  const workspace = path.join(temporaryDirectory, 'new-workspace');
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+
+  try {
+    fs.mkdirSync(workspace);
+    const task = store.createTask({
+      cwd: workspace,
+      executionMode: 'new',
+      instruction: '先调研可行性',
+      projectId: 'new:12345678-1234-1234-1234-123456789abc',
+      projectName: '新项目想法',
+      sourceUserId: 'owner-1',
+    });
+    const claimed = store.claimNextExecutableTask({
+      leaseOwner: 'executor-a',
+      now: '2026-07-17T01:00:00.000Z',
+    });
+
+    assert.equal(claimed.task_id, task.task_id);
+    assert.equal(claimed.execution_mode, 'new');
+    assert.equal(
+      store.bindNewTaskToThread(task.task_id, {
+        leaseOwner: 'wrong-executor',
+        threadId: THREAD_B,
+      }),
+      null,
+    );
+
+    const bound = store.bindNewTaskToThread(task.task_id, {
+      leaseOwner: 'executor-a',
+      threadId: THREAD_B,
+    });
+
+    assert.equal(bound.execution_mode, 'resume');
+    assert.equal(bound.thread_id, THREAD_B);
+    assert.equal(bound.project_id, `thread:${THREAD_B}`);
+    assert.equal(bound.project_name, '新项目想法');
+
+    const completion = store.recordCompletion({
+      cwd: workspace,
+      finalMessage: '最小方案已完成。',
+      projectId: bound.project_id,
+      projectName: bound.project_name,
+      threadId: bound.thread_id,
+      turnId: 'new-project-turn',
+    }).completion;
+    store.markTaskDone(bound.task_id, {
+      leaseOwner: 'executor-a',
+      resultCompletionId: completion.completion_id,
+    });
+
+    const followUp = handleIncomingText({
+      config: { ownerUserIds: ['owner-1'] },
+      message: { text: '新项目想法：继续做下一步', userId: 'owner-1' },
+      store,
+    });
+
+    assert.equal(followUp.task.execution_mode, 'resume');
+    assert.equal(followUp.task.thread_id, THREAD_B);
+    assert.equal(followUp.task.project_id, `thread:${THREAD_B}`);
   } finally {
     store.close();
     fs.rmSync(temporaryDirectory, { force: true, recursive: true });
@@ -241,10 +311,10 @@ test('执行结果可按线程和开始时间查找并关联回任务', () => {
       now: '2026-07-16T02:00:00.000Z',
     });
     const completion = store.recordCompletion({
-      cwd: 'E:\\workspace\\sample-api',
+      cwd: 'E:\\workweb\\anl-api',
       finalMessage: '当前版本为 1.2.3。',
       projectId: `thread:${THREAD_A}`,
-      projectName: '示例 API',
+      projectName: 'anl api',
       threadId: THREAD_A,
       turnId: 'executor-result-turn',
     }).completion;
@@ -286,19 +356,19 @@ test('完成库无记录时从最新侧栏索引按唯一标题创建线程任�
         JSON.stringify({ id: THREAD_A, thread_name: '旧标题' }),
         '{broken json',
         JSON.stringify({ id: THREAD_B, thread_name: '另一个线程' }),
-        JSON.stringify({ id: THREAD_A, thread_name: '示例 API' }),
+        JSON.stringify({ id: THREAD_A, thread_name: 'anl api' }),
       ].join('\n'),
       'utf8',
     );
     const accepted = handleIncomingText({
       config: { ownerUserIds: ['owner-1'] },
-      message: { text: '示例 API：查看当前版本', userId: 'owner-1' },
+      message: { text: 'anl api：查看当前版本', userId: 'owner-1' },
       sessionIndexPath,
       sessionsDirectory: path.join(temporaryDirectory, 'sessions'),
       store,
     });
 
-    assert.match(accepted.reply, /已收录 T-1 到「示例 API」/);
+    assert.match(accepted.reply, /已收录 T-1 到「anl api」/);
     assert.equal(accepted.task.thread_id, THREAD_A);
     assert.equal(accepted.task.project_id, `thread:${THREAD_A}`);
     assert.equal(accepted.task.completion_id, null);
@@ -316,12 +386,12 @@ test('完成库无记录时从最新侧栏索引按唯一标题创建线程任�
 
     fs.appendFileSync(
       sessionIndexPath,
-      `\n${JSON.stringify({ id: THREAD_B, thread_name: '示例 API' })}`,
+      `\n${JSON.stringify({ id: THREAD_B, thread_name: 'anl api' })}`,
       'utf8',
     );
     const duplicate = handleIncomingText({
       config: { ownerUserIds: ['owner-1'] },
-      message: { text: '示例 API：不能猜线程', userId: 'owner-1' },
+      message: { text: 'anl api：不能猜线程', userId: 'owner-1' },
       sessionIndexPath,
       sessionsDirectory: path.join(temporaryDirectory, 'sessions'),
       store,
@@ -341,10 +411,10 @@ test('执行器状态快照与异常退出租约可恢复', () => {
 
   try {
     const task = store.createTask({
-      cwd: 'E:\\workspace\\sample-api',
+      cwd: 'E:\\workweb',
       instruction: '查看当前版本',
       projectId: `thread:${THREAD_A}`,
-      projectName: '示例 API',
+      projectName: 'anl api',
       sourceUserId: 'owner-1',
       threadId: THREAD_A,
     });
@@ -392,20 +462,20 @@ test('同一微信任务的 Hook 与回退摘要只保留一条', () => {
 
   try {
     const first = store.recordCompletion({
-      cwd: 'E:\\workspace\\sample-api',
+      cwd: 'E:\\workweb',
       executorTaskId: 99,
       finalMessage: '当前版本为 1.2.3。',
       projectId: `thread:${THREAD_A}`,
-      projectName: '示例 API',
+      projectName: 'anl api',
       threadId: THREAD_A,
       turnId: 'hook-turn',
     });
     const duplicate = store.recordCompletion({
-      cwd: 'E:\\workspace\\sample-api',
+      cwd: 'E:\\workweb',
       executorTaskId: 99,
       finalMessage: '不应覆盖原结果',
       projectId: `thread:${THREAD_A}`,
-      projectName: '示例 API',
+      projectName: 'anl api',
       threadId: THREAD_A,
       turnId: 'wechat-executor-task-99',
     });

@@ -1,10 +1,13 @@
 'use strict';
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const {
+  CODEX_HOME,
+  SESSIONS_DIR,
+  readThreadSessionMetadata,
+} = require('./thread-session.cjs');
 
-const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const SESSION_INDEX_PATH = path.join(CODEX_HOME, 'session_index.jsonl');
 
 function normalizeTitle(value) {
@@ -52,8 +55,33 @@ function readThreadTitle(threadId, sessionIndexPath = SESSION_INDEX_PATH) {
   return null;
 }
 
-function resolveThreadTitle({ threadId, sessionIndexPath }) {
-  return readThreadTitle(threadId, sessionIndexPath);
+function subagentThreadTitle(parentTitle, threadId, subagentLabel) {
+  const shortThreadId = String(threadId).replaceAll('-', '').slice(-8);
+  const suffix = subagentLabel
+    ? `${subagentLabel}·${shortThreadId}`
+    : `子任务·${shortThreadId}`;
+  const maximumParentLength = Math.max(240 - suffix.length - 3, 1);
+  const normalizedParentTitle = normalizeTitle(parentTitle).slice(0, maximumParentLength);
+  return `${normalizedParentTitle} / ${suffix}`;
+}
+
+function resolveThreadTitle({ threadId, sessionIndexPath, sessionsDirectory = SESSIONS_DIR }) {
+  const directTitle = readThreadTitle(threadId, sessionIndexPath);
+
+  if (directTitle) {
+    return directTitle;
+  }
+
+  const metadata = readThreadSessionMetadata(threadId, sessionsDirectory);
+
+  if (metadata?.threadSource !== 'subagent' || !metadata.parentThreadId) {
+    return null;
+  }
+
+  const parentTitle = readThreadTitle(metadata.parentThreadId, sessionIndexPath);
+  return parentTitle
+    ? subagentThreadTitle(parentTitle, threadId, metadata.subagentLabel)
+    : null;
 }
 
 module.exports = {
@@ -61,4 +89,5 @@ module.exports = {
   SESSION_INDEX_PATH,
   readThreadTitle,
   resolveThreadTitle,
+  subagentThreadTitle,
 };

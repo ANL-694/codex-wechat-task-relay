@@ -1,5 +1,6 @@
 'use strict';
 
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -24,6 +25,8 @@ const TEXT_EXTENSIONS = new Set([
   '.md',
   '.ps1',
   '.py',
+  '.toml',
+  '.txt',
   '.vbs',
   '.xml',
   '.yml',
@@ -39,6 +42,16 @@ const RULES = [
   ['微信用户 ID', /\bwxid[_][a-z0-9_-]{4,}\b/i],
   ['微信会话目录', /\bxwechat[_]files\b/i],
   ['本机用户目录', /(?:[A-Za-z]:\\Users\\|\/Users\/)[^\s"'`]+/i],
+  ['Codex 会话目录', /(?:[A-Za-z]:\\|\/)[^\s"'`]*\.codex[\\/]sessions\b/i],
+];
+const FORBIDDEN_TRACKED_PATHS = [
+  ['私有运行配置', (file) => file === 'config/projects.json'],
+  ['运行数据', (file) => file === 'data' || file.startsWith('data/')],
+  ['本机桌面程序', (file) => file === '程序' || file.startsWith('程序/')],
+  ['本地代理配置', (file) => file === '.agents' || file.startsWith('.agents/') || file === '.codex' || file.startsWith('.codex/')],
+  ['环境变量文件', (file) => /(?:^|\/)\.env(?:\.|$)/i.test(file)],
+  ['证书或密钥文件', (file) => /\.(?:pem|key|pfx|p12)$/i.test(file)],
+  ['二进制或图片', (file) => /\.(?:exe|dll|msi|png|jpe?g|gif|webp|ico|zip|7z)$/i.test(file)],
 ];
 
 function listFiles(directory) {
@@ -64,6 +77,45 @@ function lineNumber(source, index) {
   return source.slice(0, index).split(/\r?\n/).length;
 }
 
+function runGit(argumentsToPass) {
+  const result = spawnSync('git', argumentsToPass, {
+    cwd: PROJECT_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+    windowsHide: true,
+  });
+
+  if (result.error || result.status !== 0) {
+    throw new Error(result.error?.message || result.stderr || 'git 命令执行失败');
+  }
+
+  return result.stdout;
+}
+
+function auditTrackedPaths(findings) {
+  const trackedFiles = runGit(['ls-files', '-z']).split('\0').filter(Boolean);
+
+  for (const file of trackedFiles) {
+    for (const [rule, matches] of FORBIDDEN_TRACKED_PATHS) {
+      if (matches(file)) {
+        findings.push({ file, line: 1, rule });
+      }
+    }
+  }
+}
+
+function auditGitHistory(findings) {
+  const source = runGit(['log', '--all', '--format=', '--no-ext-diff', '-p']);
+
+  for (const [rule, pattern] of RULES) {
+    const match = source.match(pattern);
+
+    if (match && Number.isInteger(match.index)) {
+      findings.push({ file: 'git-history', line: lineNumber(source, match.index), rule });
+    }
+  }
+}
+
 function main() {
   const findings = [];
   const forbiddenPaths = ['config/projects.json'];
@@ -85,6 +137,13 @@ function main() {
         findings.push({ file: relativePath, line: lineNumber(source, match.index), rule });
       }
     }
+  }
+
+  try {
+    auditTrackedPaths(findings);
+    auditGitHistory(findings);
+  } catch (error) {
+    findings.push({ file: 'git', line: 1, rule: `无法完成 Git 审计：${error.message || error}` });
   }
 
   if (findings.length > 0) {

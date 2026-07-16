@@ -16,10 +16,11 @@ const START_TIME = '2026-07-16T10:00:00.000Z';
 function taskInput(taskId, overrides = {}) {
   return {
     attempt_count: 0,
-    cwd: 'E:\\workspace\\sample-api',
+    cwd: 'E:\\workweb',
+    execution_mode: 'resume',
     instruction: `查看 T-${taskId} 当前版本`,
     project_id: `thread:${THREAD_ID}`,
-    project_name: '示例 API',
+    project_name: 'anl api',
     status: 'pending',
     task_id: taskId,
     thread_id: THREAD_ID,
@@ -42,6 +43,24 @@ class FakeStore {
 
   addTask(task) {
     this.tasks.push({ ...task });
+  }
+
+  bindNewTaskToThread(taskId, options) {
+    const stored = this.tasks.find((task) => task.task_id === taskId);
+
+    if (
+      !stored ||
+      stored.status !== 'running' ||
+      stored.lease_owner !== options.leaseOwner ||
+      stored.execution_mode !== 'new'
+    ) {
+      return null;
+    }
+
+    stored.execution_mode = 'resume';
+    stored.project_id = `thread:${options.threadId}`;
+    stored.thread_id = options.threadId;
+    return { ...stored };
   }
 
   addHookCompletion(task, overrides = {}) {
@@ -248,6 +267,87 @@ test('notify hook 未入库时使用稳定 turnId 补建完成摘要', async () 
   assert.equal(store.recordedInputs[0].executorTaskId, task.task_id);
   assert.equal(store.recordedInputs[0].finalMessage, '回退保存的最终答复');
   assert.equal(store.markDoneCalls[0].options.resultCompletionId, 1);
+});
+
+test('新任务返回线程标识后绑定为 resume 并用原名称通知', async () => {
+  const newThreadId = '22222222-2222-4222-8222-222222222222';
+  const task = taskInput(20, {
+    cwd: 'E:\\Codex临时任务\\task-20',
+    execution_mode: 'new',
+    project_id: 'new:task-20',
+    project_name: '新项目想法',
+    thread_id: null,
+  });
+  const store = new FakeStore([task]);
+  const executor = createCodexExecutor({
+    leaseOwner: 'executor-test',
+    logger: silentLogger(),
+    notifyWaitMs: 0,
+    now: () => new Date(START_TIME),
+    pollIntervalMs: 60_000,
+    runTask: async (claimedTask) => ({
+      ...successfulResult(claimedTask, '最小方案已完成。'),
+      threadId: newThreadId,
+    }),
+    store,
+  });
+
+  executor.start();
+  await waitUntil(() => store.tasks[0].status === 'done', '新任务完成并绑定');
+  await executor.stop();
+
+  assert.equal(store.tasks[0].execution_mode, 'resume');
+  assert.equal(store.tasks[0].thread_id, newThreadId);
+  assert.equal(store.tasks[0].project_id, `thread:${newThreadId}`);
+  assert.equal(store.recordedInputs[0].projectName, '新项目想法');
+  assert.equal(store.recordedInputs[0].threadId, newThreadId);
+});
+
+test('新任务启动线程后即使首轮失败也在重试时 resume 同一线程', async () => {
+  const newThreadId = '22222222-2222-4222-8222-222222222222';
+  const task = taskInput(21, {
+    cwd: 'E:\\Codex临时任务\\task-21',
+    execution_mode: 'new',
+    project_id: 'new:task-21',
+    project_name: '失败重试项目',
+    thread_id: null,
+  });
+  const store = new FakeStore([task]);
+  const seenModes = [];
+  const executor = createCodexExecutor({
+    leaseOwner: 'executor-test',
+    logger: silentLogger(),
+    notifyWaitMs: 0,
+    now: () => new Date(START_TIME),
+    pollIntervalMs: 60_000,
+    retryBaseMs: 0,
+    retryMaxMs: 0,
+    runTask: async (claimedTask) => {
+      seenModes.push(claimedTask.execution_mode);
+
+      if (seenModes.length === 1) {
+        return {
+          completed: false,
+          exitCode: 1,
+          lastMessage: null,
+          threadId: newThreadId,
+          timedOut: false,
+          workingDirectory: claimedTask.cwd,
+        };
+      }
+
+      return successfulResult(claimedTask, '重试完成。');
+    },
+    store,
+  });
+
+  executor.start();
+  await waitUntil(() => store.tasks[0].status === 'done', '绑定后的任务重试完成');
+  await executor.stop();
+
+  assert.deepEqual(seenModes, ['new', 'resume']);
+  assert.equal(store.tasks[0].thread_id, newThreadId);
+  assert.equal(store.requeueCalls.length, 1);
 });
 
 test('可重试错误按指数退避并且日志不泄露微信指令', async () => {

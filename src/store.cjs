@@ -5,10 +5,20 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { DATABASE_PATH, DATA_DIR } = require('./constants.cjs');
 
-const EXECUTABLE_THREAD_TASK_SQL = `
-  thread_id IS NOT NULL
-  AND length(trim(thread_id)) > 0
-  AND project_id = 'thread:' || thread_id
+const EXECUTABLE_TASK_SQL = `
+  (
+    execution_mode = 'new'
+    AND (thread_id IS NULL OR length(trim(thread_id)) = 0)
+    AND project_id LIKE 'new:%'
+    AND cwd IS NOT NULL
+    AND length(trim(cwd)) > 0
+  )
+  OR (
+    (execution_mode IS NULL OR execution_mode = 'resume')
+    AND thread_id IS NOT NULL
+    AND length(trim(thread_id)) > 0
+    AND project_id = 'thread:' || thread_id
+  )
 `;
 const TASK_ERROR_LIMIT = 4000;
 
@@ -34,6 +44,16 @@ function projectThreadId(projectId) {
 
 function taskError(error) {
   return String(error instanceof Error ? error.message : error || '').slice(0, TASK_ERROR_LIMIT);
+}
+
+function normalizeExecutionMode(value) {
+  const normalized = String(value || 'resume').trim().toLocaleLowerCase('en-US');
+
+  if (normalized === 'new' || normalized === 'resume') {
+    return normalized;
+  }
+
+  throw new TypeError('Task execution mode must be new or resume');
 }
 
 function createStore(databasePath = DATABASE_PATH) {
@@ -85,6 +105,7 @@ function createStore(databasePath = DATABASE_PATH) {
       lease_owner TEXT,
       lease_expires_at TEXT,
       result_completion_id INTEGER,
+      execution_mode TEXT NOT NULL DEFAULT 'resume',
       FOREIGN KEY(completion_id) REFERENCES completions(completion_id),
       FOREIGN KEY(result_completion_id) REFERENCES completions(completion_id)
     );
@@ -117,6 +138,7 @@ function createStore(databasePath = DATABASE_PATH) {
     ['lease_owner', 'TEXT'],
     ['lease_expires_at', 'TEXT'],
     ['result_completion_id', 'INTEGER'],
+    ['execution_mode', "TEXT NOT NULL DEFAULT 'resume'"],
   ]);
   const taskColumns = new Set(
     database.prepare('PRAGMA table_info(tasks)').all().map((column) => column.name),
@@ -288,17 +310,17 @@ function createStore(databasePath = DATABASE_PATH) {
           (
             SELECT COUNT(*)
             FROM tasks
-            WHERE status = 'pending' AND ${EXECUTABLE_THREAD_TASK_SQL}
+            WHERE status = 'pending' AND (${EXECUTABLE_TASK_SQL})
           ) AS pending_tasks,
           (
             SELECT COUNT(*)
             FROM tasks
-            WHERE status = 'running' AND ${EXECUTABLE_THREAD_TASK_SQL}
+            WHERE status = 'running' AND (${EXECUTABLE_TASK_SQL})
           ) AS running_tasks,
           (
             SELECT COUNT(*)
             FROM tasks
-            WHERE status = 'failed' AND ${EXECUTABLE_THREAD_TASK_SQL}
+            WHERE status = 'failed' AND (${EXECUTABLE_TASK_SQL})
           ) AS failed_tasks
       `)
       .get();
@@ -317,7 +339,7 @@ function createStore(databasePath = DATABASE_PATH) {
         .prepare(`
           SELECT task_id, project_name, instruction, started_at
           FROM tasks
-          WHERE status = 'running' AND ${EXECUTABLE_THREAD_TASK_SQL}
+          WHERE status = 'running' AND (${EXECUTABLE_TASK_SQL})
           ORDER BY started_at ASC, task_id ASC
           LIMIT 1
         `)
@@ -328,7 +350,7 @@ function createStore(databasePath = DATABASE_PATH) {
           SELECT task_id, project_name, last_error, completed_at
           FROM tasks
           WHERE status = 'failed'
-            AND ${EXECUTABLE_THREAD_TASK_SQL}
+            AND (${EXECUTABLE_TASK_SQL})
             AND last_error IS NOT NULL
           ORDER BY completed_at DESC, task_id DESC
           LIMIT 1
@@ -373,9 +395,14 @@ function createStore(databasePath = DATABASE_PATH) {
     const sourceUserId = String(task.sourceUserId || '').trim();
     const cwdSource = Object.hasOwn(task, 'cwd') ? task.cwd : completion?.cwd;
     const cwd = String(cwdSource || '').trim() || null;
+    const executionMode = normalizeExecutionMode(task.executionMode);
 
     if (!projectId || !projectName || !instruction || !sourceUserId) {
       throw new TypeError('Task project, name, instruction and source user are required');
+    }
+
+    if (executionMode === 'new' && (threadId || !projectId.startsWith('new:') || !cwd)) {
+      throw new TypeError('New task requires an isolated directory and a new project identifier');
     }
 
     const result = database
@@ -388,8 +415,9 @@ function createStore(databasePath = DATABASE_PATH) {
           cwd,
           instruction,
           source_user_id,
+          execution_mode,
           created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         projectId,
@@ -399,6 +427,7 @@ function createStore(databasePath = DATABASE_PATH) {
         cwd,
         instruction,
         sourceUserId,
+        executionMode,
         nowIso(),
       );
 
@@ -407,6 +436,53 @@ function createStore(databasePath = DATABASE_PATH) {
 
   function getTask(taskId) {
     return database.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) || null;
+  }
+
+  function bindNewTaskToThread(taskId, options = {}) {
+    const threadId = String(options.threadId || '').trim();
+    const leaseOwner = String(options.leaseOwner || '').trim();
+
+    if (!threadId) {
+      throw new TypeError('threadId is required');
+    }
+
+    const existing = getTask(taskId);
+
+    if (
+      existing?.execution_mode === 'resume' &&
+      existing.thread_id === threadId &&
+      existing.project_id === `thread:${threadId}`
+    ) {
+      return existing;
+    }
+
+    if (!existing || existing.execution_mode !== 'new') {
+      return null;
+    }
+
+    const parameters = [`thread:${threadId}`, threadId, taskId];
+    const leaseGuard = leaseOwner ? ' AND lease_owner = ?' : '';
+
+    if (leaseOwner) {
+      parameters.push(leaseOwner);
+    }
+
+    const result = database
+      .prepare(`
+        UPDATE tasks
+        SET
+          project_id = ?,
+          thread_id = ?,
+          execution_mode = 'resume'
+        WHERE task_id = ?
+          AND status = 'running'
+          AND execution_mode = 'new'
+          AND (thread_id IS NULL OR length(trim(thread_id)) = 0)
+          ${leaseGuard}
+      `)
+      .run(...parameters);
+
+    return Number(result.changes) === 1 ? getTask(taskId) : null;
   }
 
   function listTasks(projectId = null) {
@@ -427,7 +503,7 @@ function createStore(databasePath = DATABASE_PATH) {
           FROM tasks
           WHERE project_id = ?
             AND status <> 'done'
-            AND ${EXECUTABLE_THREAD_TASK_SQL}
+            AND (${EXECUTABLE_TASK_SQL})
           ORDER BY task_id DESC
           LIMIT 50
         `)
@@ -439,7 +515,7 @@ function createStore(databasePath = DATABASE_PATH) {
         SELECT *
         FROM tasks
         WHERE status <> 'done'
-          AND ${EXECUTABLE_THREAD_TASK_SQL}
+          AND (${EXECUTABLE_TASK_SQL})
         ORDER BY task_id DESC
         LIMIT 50
       `)
@@ -460,7 +536,7 @@ function createStore(databasePath = DATABASE_PATH) {
           lease_owner = NULL,
           lease_expires_at = NULL
         WHERE status = 'running'
-          AND ${EXECUTABLE_THREAD_TASK_SQL}
+          AND (${EXECUTABLE_TASK_SQL})
           AND lease_expires_at IS NOT NULL
           AND lease_expires_at <= ?
       `)
@@ -483,7 +559,7 @@ function createStore(databasePath = DATABASE_PATH) {
           next_attempt_at = ?,
           lease_owner = NULL,
           lease_expires_at = NULL
-        WHERE status = 'running' AND ${EXECUTABLE_THREAD_TASK_SQL}
+        WHERE status = 'running' AND (${EXECUTABLE_TASK_SQL})
       `)
       .run(timestamp);
 
@@ -514,7 +590,7 @@ function createStore(databasePath = DATABASE_PATH) {
           SELECT *
           FROM tasks
           WHERE status = 'pending'
-            AND ${EXECUTABLE_THREAD_TASK_SQL}
+            AND (${EXECUTABLE_TASK_SQL})
             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
           ORDER BY task_id ASC
           LIMIT 1
@@ -538,7 +614,7 @@ function createStore(databasePath = DATABASE_PATH) {
             lease_expires_at = ?
           WHERE task_id = ?
             AND status = 'pending'
-            AND ${EXECUTABLE_THREAD_TASK_SQL}
+            AND (${EXECUTABLE_TASK_SQL})
             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         `)
         .run(timestamp, leaseOwner, leaseExpiresAt, task.task_id, timestamp);
@@ -688,6 +764,7 @@ function createStore(databasePath = DATABASE_PATH) {
   }
 
   return {
+    bindNewTaskToThread,
     close: () => database.close(),
     claimNextExecutableTask,
     createTask,

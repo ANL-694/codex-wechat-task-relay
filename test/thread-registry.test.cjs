@@ -25,24 +25,24 @@ test('侧栏线程从最新 turn_context 恢复原工作目录', () => {
     fs.mkdirSync(sessionDirectory, { recursive: true });
     fs.writeFileSync(
       sessionIndexPath,
-      `${JSON.stringify({ id: threadId, thread_name: '示例 API' })}\n`,
+      `${JSON.stringify({ id: threadId, thread_name: 'anl api' })}\n`,
       'utf8',
     );
     fs.writeFileSync(
       sessionPath,
       [
         JSON.stringify({ type: 'session_meta', payload: { cwd: 'E:\\旧目录' } }),
-        JSON.stringify({ type: 'turn_context', payload: { cwd: 'E:\\workspace\\sample-api' } }),
+        JSON.stringify({ type: 'turn_context', payload: { cwd: 'E:\\workweb' } }),
       ].join('\n'),
       'utf8',
     );
 
-    assert.equal(readThreadSessionCwd(threadId, sessionsDirectory), 'E:\\workspace\\sample-api');
-    assert.deepEqual(findLatestThreadsByTitle('示例 API', sessionIndexPath, sessionsDirectory), [
+    assert.equal(readThreadSessionCwd(threadId, sessionsDirectory), 'E:\\workweb');
+    assert.deepEqual(findLatestThreadsByTitle('anl api', sessionIndexPath, sessionsDirectory), [
       {
-        cwd: 'E:\\workspace\\sample-api',
+        cwd: 'E:\\workweb',
         projectId: `thread:${threadId}`,
-        projectName: '示例 API',
+        projectName: 'anl api',
         threadId,
         updatedAt: null,
       },

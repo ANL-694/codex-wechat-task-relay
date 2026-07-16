@@ -34,6 +34,27 @@ function buildCodexResumeArguments({ lastMessagePath, threadId, workingDirectory
   ];
 }
 
+function buildCodexNewArguments({ lastMessagePath, workingDirectory }) {
+  return [
+    'exec',
+    '-C',
+    workingDirectory,
+    '--skip-git-repo-check',
+    '--json',
+    '--output-last-message',
+    lastMessagePath,
+    '-',
+  ];
+}
+
+function isExistingDirectory(directory) {
+  try {
+    return fs.statSync(directory).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function parseCodexJsonLine(line, state) {
   let event;
 
@@ -91,13 +112,27 @@ async function runCodexTask(task, options = {}) {
   const lastMessagePath = path.join(runDirectory, 'last-message.txt');
   const prompt = createExecutorPrompt(task.instruction);
   const codexPath = options.codexPath || findCodexExecutable(options.locatorOptions);
-  const workingDirectory =
-    task.cwd && fs.existsSync(task.cwd) ? task.cwd : options.projectRoot || PROJECT_ROOT;
-  const argumentsToPass = buildCodexResumeArguments({
-    lastMessagePath,
-    threadId: task.thread_id,
-    workingDirectory,
-  });
+  const executionMode = String(task.execution_mode || 'resume').trim();
+  let workingDirectory;
+
+  if (executionMode === 'new') {
+    if (!task.cwd || !isExistingDirectory(task.cwd)) {
+      throw new Error('新任务的隔离工作目录不存在。');
+    }
+
+    workingDirectory = task.cwd;
+  } else {
+    workingDirectory =
+      task.cwd && isExistingDirectory(task.cwd) ? task.cwd : options.projectRoot || PROJECT_ROOT;
+  }
+
+  const argumentsToPass = executionMode === 'new'
+    ? buildCodexNewArguments({ lastMessagePath, workingDirectory })
+    : buildCodexResumeArguments({
+        lastMessagePath,
+        threadId: task.thread_id,
+        workingDirectory,
+      });
   const state = {
     lastAgentMessage: null,
     threadId: null,
@@ -205,6 +240,7 @@ module.exports = {
   DEFAULT_TIMEOUT_MS,
   MAX_STDERR_TAIL_CHARS,
   appendTail,
+  buildCodexNewArguments,
   buildCodexResumeArguments,
   createExecutorPrompt,
   parseCodexJsonLine,

@@ -22,7 +22,11 @@ const {
   keepQrLoginAlive,
 } = require('../src/wechat-worker.cjs');
 const { writeLoginQrPng } = require('../src/login-qr.cjs');
-const { readThreadTitle, resolveThreadTitle } = require('../src/thread-title.cjs');
+const {
+  readThreadTitle,
+  resolveThreadTitle,
+  subagentThreadTitle,
+} = require('../src/thread-title.cjs');
 const { acquireWorkerLock } = require('../src/worker-lock.cjs');
 const {
   rotateLog,
@@ -35,10 +39,10 @@ function makeConfig() {
     ownerUserIds: ['owner-1'],
     projects: [
       {
-        aliases: ['sample'],
-        cwdPrefixes: ['C:\\workspace\\sample-project'],
-        id: 'sample',
-        name: '示例项目',
+        aliases: ['bds'],
+        cwdPrefixes: ['E:\\workspace\\BDS'],
+        id: 'bds',
+        name: 'BDS',
       },
     ],
   });
@@ -58,18 +62,18 @@ function withStore(run) {
 
 test('按最长工作目录前缀匹配项目', () => {
   const config = makeConfig();
-  const project = resolveProjectByCwd('C:\\workspace\\sample-project\\plugins\\ExamplePlugin', config);
+  const project = resolveProjectByCwd('E:\\workspace\\BDS\\plugins\\AdventureCore', config);
 
-  assert.equal(project.id, 'sample');
+  assert.equal(project.id, 'bds');
 });
 
 test('完成摘要保留原文并按 thread 和 turn 去重', () =>
   withStore((store) => {
     const input = {
-      cwd: 'C:\\workspace\\sample-project',
+      cwd: 'E:\\workspace\\BDS',
       finalMessage: '已完成修复，并通过验证。',
-      projectId: 'sample',
-      projectName: '示例项目',
+      projectId: 'bds',
+      projectName: 'BDS',
       threadId: 'thread-1',
       turnId: 'turn-1',
     };
@@ -183,13 +187,13 @@ test('任务列表忽略没有真实线程绑定的旧示例任务', () =>
 test('控制状态只暴露微信凭据和 owner 上下文状态', () => {
   const status = buildWeChatStatus({
     contextTokens: {
-      'owner-1': 'test-context-value',
+      'owner-1': 'secret-context-token',
       visitor: '',
     },
     contextUpdatedAt: '2026-07-16T09:00:00.000Z',
     credentials: {
       baseUrl: 'https://example.com',
-      token: 'test-credential-value',
+      token: 'secret-credential-token',
     },
     credentialsUpdatedAt: '2026-07-16T08:00:00.000Z',
     cursorUpdatedAt: '2026-07-16T08:59:30.000Z',
@@ -235,7 +239,7 @@ test('微信在线状态要求 worker 运行且 cursor 在九十秒内更新', (
 });
 
 test('控制状态按 Codex 顶层 notify 判断真实 hook', () => {
-  const relayScript = 'C:\\workspace\\sample-relay\\src\\codex-notify.cjs';
+  const relayScript = 'E:\\对接微信\\src\\codex-notify.cjs';
   const installed = `${JSON.stringify(['node', '--no-warnings', relayScript])}\n[features]\nflag = true\n`;
   const nestedOnly = `[features]\nnotify = ${JSON.stringify(['node', relayScript])}\n`;
 
@@ -405,6 +409,18 @@ test('worker start 使用隐藏 detached 进程并重定向标准日志', async 
 test('Codex notify 读取所有目录的完成事件并绑定线程标题', () =>
   withStore((store) => {
     const config = makeConfig();
+    store.createTask({
+      cwd: 'E:\\任意目录\\未配置项目',
+      instruction: '执行验证',
+      projectId: 'thread:thread-2',
+      projectName: '微信中继联调',
+      sourceUserId: 'owner-1',
+      threadId: 'thread-2',
+    });
+    store.claimNextExecutableTask({
+      leaseOwner: 'executor-test',
+      now: '2026-07-17T00:00:00.000Z',
+    });
     const result = processCodexNotification(
       [
         JSON.stringify({
@@ -418,7 +434,7 @@ test('Codex notify 读取所有目录的完成事件并绑定线程标题', () =
       ],
       {
         config,
-        environment: { CODEX_WECHAT_EXECUTOR_TASK_ID: '42' },
+        environment: { CODEX_WECHAT_EXECUTOR_TASK_ID: '1' },
         resolveThreadTitle: () => '微信中继联调',
         store,
       },
@@ -428,8 +444,129 @@ test('Codex notify 读取所有目录的完成事件并绑定线程标题', () =
     assert.equal(result.completion.final_message, '最终摘要：校验已通过。');
     assert.equal(result.completion.project_id, 'thread:thread-2');
     assert.equal(result.completion.project_name, '微信中继联调');
-    assert.equal(result.completion.executor_task_id, 42);
+    assert.equal(result.completion.executor_task_id, 1);
   }));
+
+test('新建任务的 Hook 优先使用微信指定名称', () =>
+  withStore((store) => {
+    store.createTask({
+      cwd: 'E:\\Codex临时任务\\task-1',
+      executionMode: 'new',
+      instruction: '先调研可行性',
+      projectId: 'new:task-1',
+      projectName: '新项目想法',
+      sourceUserId: 'owner-1',
+    });
+    store.claimNextExecutableTask({
+      leaseOwner: 'executor-test',
+      now: '2026-07-17T00:00:00.000Z',
+    });
+
+    const result = processCodexNotification(
+      [
+        JSON.stringify({
+          cwd: 'E:\\Codex临时任务\\task-1',
+          'input-messages': ['先调研可行性'],
+          'last-assistant-message': '已给出最小方案。',
+          'thread-id': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+          'turn-id': 'new-task-turn',
+          type: 'agent-turn-complete',
+        }),
+      ],
+      {
+        environment: { CODEX_WECHAT_EXECUTOR_TASK_ID: '1' },
+        resolveThreadTitle: () => '自动生成的其他标题',
+        store,
+      },
+    );
+
+    assert.equal(result.completion.project_name, '新项目想法');
+    assert.equal(result.completion.project_id, 'thread:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+    assert.equal(result.completion.executor_task_id, null);
+  }));
+
+test('Codex notify 为子代理生成父任务可回复名称且不占用父执行器结果', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-subagent-notify-'));
+  const sessionIndexPath = path.join(temporaryDirectory, 'session_index.jsonl');
+  const sessionsDirectory = path.join(temporaryDirectory, 'sessions');
+  const parentThreadId = '33333333-3333-4333-8333-333333333333';
+  const childThreadId = '44444444-4444-4444-8444-444444444444';
+  const childDirectory = path.join(sessionsDirectory, '2026', '07', '17');
+  const childSessionPath = path.join(
+    childDirectory,
+    `rollout-2026-07-17T00-00-00-${childThreadId}.jsonl`,
+  );
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+
+  try {
+    fs.mkdirSync(childDirectory, { recursive: true });
+    fs.writeFileSync(
+      sessionIndexPath,
+      `${JSON.stringify({ id: parentThreadId, thread_name: 'anl code' })}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      childSessionPath,
+      `${JSON.stringify({
+        type: 'session_meta',
+        payload: {
+          cwd: 'E:\\workweb',
+          parent_thread_id: parentThreadId,
+          thread_source: 'subagent',
+        },
+      })}\n`,
+      'utf8',
+    );
+    store.createTask({
+      cwd: 'E:\\workweb',
+      instruction: '继续父任务',
+      projectId: `thread:${parentThreadId}`,
+      projectName: 'anl code',
+      sourceUserId: 'owner-1',
+      threadId: parentThreadId,
+    });
+
+    const result = processCodexNotification(
+      [
+        JSON.stringify({
+          cwd: 'E:\\workweb',
+          'input-messages': ['内部提示词不应进入标题'],
+          'last-assistant-message': '子任务已完成。',
+          'thread-id': childThreadId,
+          'turn-id': 'child-turn',
+          type: 'agent-turn-complete',
+        }),
+      ],
+      {
+        environment: { CODEX_WECHAT_EXECUTOR_TASK_ID: '1' },
+        sessionIndexPath,
+        sessionsDirectory,
+        store,
+      },
+    );
+
+    assert.equal(result.inserted, true);
+    assert.equal(result.completion.project_name, 'anl code / 子任务·44444444');
+    assert.equal(result.completion.thread_id, childThreadId);
+    assert.equal(result.completion.executor_task_id, null);
+    assert.doesNotMatch(result.completion.project_name, /内部提示词/);
+
+    const followUp = handleIncomingText({
+      config: makeConfig(),
+      message: {
+        text: 'anl code / 子任务·44444444：继续检查',
+        userId: 'owner-1',
+      },
+      store,
+    });
+
+    assert.equal(followUp.task.thread_id, childThreadId);
+    assert.equal(followUp.task.project_id, `thread:${childThreadId}`);
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
 
 test('Codex notify 忽略没有侧栏标题的内部任务', () =>
   withStore((store) => {
@@ -455,26 +592,26 @@ test('仅授权用户可以按线程名字回复并写入任务队列', () =>
   withStore((store) => {
     const config = makeConfig();
     store.recordCompletion({
-      cwd: 'C:\\workspace\\sample-project',
+      cwd: 'E:\\workspace\\BDS',
       finalMessage: '线程任务已完成。',
       projectId: 'thread:thread-3',
-      projectName: '示例联调线程',
+      projectName: 'BDS 联调线程',
       threadId: 'thread-3',
       turnId: 'turn-3',
     });
     const denied = handleIncomingText({
       config,
-      message: { text: '示例联调线程: 继续', userId: 'visitor' },
+      message: { text: 'BDS 联调线程: 继续', userId: 'visitor' },
       store,
     });
     const accepted = handleIncomingText({
       config,
-      message: { text: '示例联调线程: 继续做下一步', userId: 'owner-1' },
+      message: { text: 'BDS 联调线程: 继续做下一步', userId: 'owner-1' },
       store,
     });
 
     assert.equal(denied.reply, '当前微信收件箱未授权。');
-    assert.match(accepted.reply, /已收录 T-1 到「示例联调线程」/);
+    assert.match(accepted.reply, /已收录 T-1 到「BDS 联调线程」/);
     assert.equal(store.listTasks('thread:thread-3').length, 1);
   }));
 
@@ -490,6 +627,82 @@ test('未授权消息不持久化原文', () =>
     assert.equal(denied.reply, '当前微信收件箱未授权。');
     assert.equal(candidate.user_id, 'visitor');
     assert.equal(Object.hasOwn(candidate, 'last_message'), false);
+  }));
+
+test('授权用户可用新建命令创建隔离任务且未授权用户不会创建目录', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-new-command-'));
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+  let createCalls = 0;
+  const createWorkspace = () => {
+    createCalls += 1;
+    const workspace = path.join(temporaryDirectory, `workspace-${createCalls}`);
+    fs.mkdirSync(workspace);
+    return {
+      id: `12345678-1234-1234-1234-123456789ab${createCalls}`,
+      workspace,
+    };
+  };
+
+  try {
+    const denied = handleIncomingText({
+      config: makeConfig(),
+      createWorkspace,
+      message: {
+        text: '/新建 新项目想法：先调研可行性并给出最小方案',
+        userId: 'visitor',
+      },
+      store,
+    });
+    const accepted = handleIncomingText({
+      config: makeConfig(),
+      createWorkspace,
+      message: {
+        text: '/新建 新项目想法：先调研可行性并给出最小方案',
+        userId: 'owner-1',
+      },
+      store,
+    });
+
+    assert.equal(denied.reply, '当前微信收件箱未授权。');
+    assert.equal(createCalls, 1);
+    assert.match(accepted.reply, /已新建 T-1「新项目想法」/);
+    assert.equal(accepted.task.execution_mode, 'new');
+    assert.equal(accepted.task.thread_id, null);
+    assert.match(accepted.task.project_id, /^new:/);
+    assert.equal(accepted.task.cwd, path.join(temporaryDirectory, 'workspace-1'));
+    assert.equal(store.getQueueCounts().pendingTasks, 1);
+
+    const taskList = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '/任务', userId: 'owner-1' },
+      store,
+    });
+    assert.match(taskList.reply, /T-1 · 新项目想法 · pending/);
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('新建命令格式错误或隔离目录创建失败时不落库', () =>
+  withStore((store) => {
+    const malformed = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '/新建 缺少分隔符', userId: 'owner-1' },
+      store,
+    });
+    const failed = handleIncomingText({
+      config: makeConfig(),
+      createWorkspace() {
+        throw new Error('磁盘不可用');
+      },
+      message: { text: '/新建 新项目：第一步', userId: 'owner-1' },
+      store,
+    });
+
+    assert.equal(malformed.reply, '格式：/新建 <任务名字>：<第一步指令>');
+    assert.match(failed.reply, /新建任务失败/);
+    assert.equal(store.listTasks().length, 0);
   }));
 
 test('线程名字可直接关联下一步', () =>
@@ -541,6 +754,17 @@ test('优先读取 Codex 本机索引里的最新线程标题', () => {
   } finally {
     fs.rmSync(temporaryDirectory, { force: true, recursive: true });
   }
+});
+
+test('子代理名称始终附带短线程标识避免同名歧义', () => {
+  assert.equal(
+    subagentThreadTitle(
+      '父任务',
+      '44444444-4444-4444-8444-444444444444',
+      'review',
+    ),
+    '父任务 / review·44444444',
+  );
 });
 
 test('微信 worker 同时只能启动一个实例', () => {
@@ -624,10 +848,10 @@ test('长摘要从失败分片继续推送，不重发已确认分片', async ()
     projects: [],
   });
   const completion = store.recordCompletion({
-    cwd: 'C:\\workspace\\sample-project',
+    cwd: 'E:\\workspace\\BDS',
     finalMessage: '摘要'.repeat(700),
-    projectId: 'sample',
-    projectName: '示例项目',
+    projectId: 'bds',
+    projectName: 'BDS',
     threadId: 'thread-3',
     turnId: 'turn-3',
   }).completion;
