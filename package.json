@@ -1,0 +1,40 @@
+{
+  "name": "codex-wechat-task-relay",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "将 Codex 完成摘要推送到微信，并按线程接收下一步任务。",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ANL-694/codex-wechat-task-relay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ANL-694/codex-wechat-task-relay/issues"
+  },
+  "homepage": "https://github.com/ANL-694/codex-wechat-task-relay#readme",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/wechat-worker.cjs",
+    "control:status": "node --no-warnings src/control.cjs status",
+    "control:start": "node --no-warnings src/control.cjs start",
+    "control:stop": "node --no-warnings src/control.cjs stop",
+    "audit:public": "node --no-warnings scripts/audit-public-release.cjs",
+    "doctor": "node --no-warnings src/cli.cjs doctor",
+    "projects": "node --no-warnings src/cli.cjs projects",
+    "tasks": "node --no-warnings src/cli.cjs tasks",
+    "owners": "node --no-warnings src/cli.cjs owners",
+    "owner:allow": "node --no-warnings src/cli.cjs owner:allow",
+    "demo": "node --no-warnings src/cli.cjs demo",
+    "show-qr": "node --no-warnings scripts/open-live-qr.cjs",
+    "install-hook": "node --no-warnings scripts/configure-notify.cjs install",
+    "remove-hook": "node --no-warnings scripts/configure-notify.cjs remove",
+    "test": "node --no-warnings --test"
+  },
+  "dependencies": {
+    "@wechatbot/wechatbot": "2.2.0",
+    "qrcode-terminal": "0.12.0"
+  }
+}

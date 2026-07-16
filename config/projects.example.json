@@ -1,0 +1,21 @@
+{
+  "completionCharsPerMessage": 3000,
+  "executorEnabled": true,
+  "notifyUnmappedProjects": true,
+  "ownerUserIds": [
+    "replace-with-your-wechat-user-id"
+  ],
+  "projects": [
+    {
+      "aliases": [
+        "示例服务",
+        "sample-api"
+      ],
+      "cwdPrefixes": [
+        "C:\\workspace\\sample-api"
+      ],
+      "id": "sample-api",
+      "name": "示例服务"
+    }
+  ]
+}

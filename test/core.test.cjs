@@ -1,0 +1,746 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { main: processCodexNotification } = require('../src/codex-notify.cjs');
+const { main: controlMain, writeJson } = require('../src/control.cjs');
+const { buildWeChatStatus, detectHookInstalled } = require('../src/control-state.cjs');
+const { formatCompletion } = require('../src/formatters.cjs');
+const { handleIncomingText } = require('../src/message-router.cjs');
+const { normalizeConfig, resolveProjectByCwd } = require('../src/runtime-config.cjs');
+const { createStore } = require('../src/store.cjs');
+const {
+  createCompletionDeliveryLoop,
+  deliverQueuedCompletions,
+  extendQrStatusTimeout,
+  isExpiredContextTokenError,
+  isFreshOwnerContextMessage,
+  keepQrLoginAlive,
+} = require('../src/wechat-worker.cjs');
+const { writeLoginQrPng } = require('../src/login-qr.cjs');
+const { readThreadTitle, resolveThreadTitle } = require('../src/thread-title.cjs');
+const { acquireWorkerLock } = require('../src/worker-lock.cjs');
+const {
+  rotateLog,
+  startWorker,
+  waitForWorkerConfirmation,
+} = require('../src/worker-launcher.cjs');
+
+function makeConfig() {
+  return normalizeConfig({
+    ownerUserIds: ['owner-1'],
+    projects: [
+      {
+        aliases: ['sample'],
+        cwdPrefixes: ['C:\\workspace\\sample-project'],
+        id: 'sample',
+        name: '示例项目',
+      },
+    ],
+  });
+}
+
+function withStore(run) {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-relay-'));
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+
+  try {
+    return run(store);
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+}
+
+test('按最长工作目录前缀匹配项目', () => {
+  const config = makeConfig();
+  const project = resolveProjectByCwd('C:\\workspace\\sample-project\\plugins\\ExamplePlugin', config);
+
+  assert.equal(project.id, 'sample');
+});
+
+test('完成摘要保留原文并按 thread 和 turn 去重', () =>
+  withStore((store) => {
+    const input = {
+      cwd: 'C:\\workspace\\sample-project',
+      finalMessage: '已完成修复，并通过验证。',
+      projectId: 'sample',
+      projectName: '示例项目',
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+    };
+    const first = store.recordCompletion(input);
+    const second = store.recordCompletion(input);
+
+    assert.equal(first.inserted, true);
+    assert.equal(second.inserted, false);
+    assert.match(formatCompletion(first.completion), /已完成修复，并通过验证。/);
+  }));
+
+test('状态接口精确统计全部待推送摘要和待处理任务', () =>
+  withStore((store) => {
+    const firstCompletion = store.recordCompletion({
+      cwd: 'E:\\workspace\\first',
+      finalMessage: '第一条摘要',
+      projectId: 'thread:first',
+      projectName: '第一条线程',
+      threadId: 'first',
+      turnId: 'first-turn',
+    }).completion;
+    store.recordCompletion({
+      cwd: 'E:\\workspace\\second',
+      finalMessage: '第二条摘要',
+      projectId: 'thread:second',
+      projectName: '第二条线程',
+      threadId: 'second',
+      turnId: 'second-turn',
+    });
+    store.markCompletionSent(firstCompletion.completion_id);
+    const firstTask = store.createTask({
+      completionId: firstCompletion.completion_id,
+      instruction: '继续第一步',
+      projectId: 'thread:first',
+      projectName: '第一条线程',
+      sourceUserId: 'owner-1',
+    });
+    store.createTask({
+      instruction: '继续第二步',
+      projectId: 'thread:second',
+      projectName: '第二条线程',
+      sourceUserId: 'owner-1',
+    });
+    store.markTaskDone(firstTask.task_id);
+
+    assert.deepEqual(store.getQueueCounts(), {
+      failedTasks: 0,
+      pendingTasks: 1,
+      queuedCompletions: 1,
+      runningTasks: 0,
+    });
+  }));
+
+test('控制状态只暴露微信凭据和 owner 上下文状态', () => {
+  const status = buildWeChatStatus({
+    contextTokens: {
+      'owner-1': 'test-context-value',
+      visitor: '',
+    },
+    contextUpdatedAt: '2026-07-16T09:00:00.000Z',
+    credentials: {
+      baseUrl: 'https://example.com',
+      token: 'test-credential-value',
+    },
+    credentialsUpdatedAt: '2026-07-16T08:00:00.000Z',
+    cursorUpdatedAt: '2026-07-16T08:59:30.000Z',
+    now: new Date('2026-07-16T09:00:00.000Z'),
+    ownerUserIds: ['owner-1'],
+    workerRunning: true,
+  });
+
+  assert.deepEqual(status, {
+    contextCount: 1,
+    contextPresent: true,
+    contextUpdatedAt: '2026-07-16T09:00:00.000Z',
+    credentialsPresent: true,
+    credentialsUpdatedAt: '2026-07-16T08:00:00.000Z',
+    cursorUpdatedAt: '2026-07-16T08:59:30.000Z',
+    online: true,
+    ownerConfigured: true,
+    ownerContextReady: true,
+  });
+  assert.doesNotMatch(JSON.stringify(status), /secret-|owner-1/);
+});
+
+test('微信在线状态要求 worker 运行且 cursor 在九十秒内更新', () => {
+  const base = {
+    contextTokens: {},
+    contextUpdatedAt: null,
+    credentials: null,
+    credentialsUpdatedAt: null,
+    cursorUpdatedAt: '2026-07-16T08:58:00.000Z',
+    now: new Date('2026-07-16T09:00:00.000Z'),
+    ownerUserIds: [],
+  };
+
+  assert.equal(buildWeChatStatus({ ...base, workerRunning: true }).online, false);
+  assert.equal(
+    buildWeChatStatus({
+      ...base,
+      cursorUpdatedAt: '2026-07-16T08:59:30.000Z',
+      workerRunning: false,
+    }).online,
+    false,
+  );
+});
+
+test('控制状态按 Codex 顶层 notify 判断真实 hook', () => {
+  const relayScript = 'C:\\workspace\\sample-relay\\src\\codex-notify.cjs';
+  const installed = `${JSON.stringify(['node', '--no-warnings', relayScript])}\n[features]\nflag = true\n`;
+  const nestedOnly = `[features]\nnotify = ${JSON.stringify(['node', relayScript])}\n`;
+
+  assert.equal(detectHookInstalled(`notify = ${installed}`, relayScript), true);
+  assert.equal(detectHookInstalled(nestedOnly, relayScript), false);
+});
+
+test('控制 start 返回与 status 同构的单行 JSON', async () => {
+  const baseStatus = {
+    command: 'status',
+    ok: true,
+    schemaVersion: 1,
+    worker: { pid: 123, running: true, startedAt: '2026-07-16T09:00:00.000Z' },
+  };
+  const result = await controlMain(['start'], {
+    startWorker: async () => ({ alreadyRunning: false, started: true }),
+    statusFactory: () => baseStatus,
+  });
+  let output = '';
+
+  writeJson(result, {
+    write(value) {
+      output += value;
+    },
+  });
+
+  assert.equal(output.split('\n').length, 2);
+  assert.deepEqual(JSON.parse(output.trim()), {
+    ...baseStatus,
+    alreadyRunning: false,
+    command: 'start',
+    started: true,
+  });
+});
+
+test('worker 日志启动前轮换并保留限定数量', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-logs-'));
+  const logPath = path.join(temporaryDirectory, 'wechat-worker.stdout.log');
+
+  try {
+    fs.writeFileSync(logPath, '第一轮日志', 'utf8');
+    const firstArchive = rotateLog(logPath, {
+      archiveLimit: 1,
+      now: new Date('2026-07-16T09:00:00.000Z'),
+    });
+    fs.writeFileSync(logPath, '第二轮日志', 'utf8');
+    const secondArchive = rotateLog(logPath, {
+      archiveLimit: 1,
+      now: new Date('2026-07-16T09:01:00.000Z'),
+    });
+
+    assert.equal(fs.existsSync(firstArchive), false);
+    assert.equal(fs.readFileSync(secondArchive, 'utf8'), '第二轮日志');
+    assert.equal(fs.existsSync(logPath), false);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('worker 启动器等待单实例锁作为启动确认', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-start-'));
+  const workerLockPath = path.join(temporaryDirectory, 'worker.lock');
+  const child = new EventEmitter();
+  child.pid = process.pid;
+
+  try {
+    fs.writeFileSync(
+      workerLockPath,
+      `${JSON.stringify({ pid: process.pid, startedAt: '2026-07-16T09:00:00.000Z' })}\n`,
+      'utf8',
+    );
+    const result = await waitForWorkerConfirmation(child, {
+      timeoutMs: 500,
+      workerLockPath,
+    });
+
+    assert.equal(result.started, true);
+    assert.equal(result.alreadyRunning, false);
+    assert.equal(result.worker.pid, process.pid);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('worker 已运行时 start 不创建第二个进程', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-single-'));
+  const workerLockPath = path.join(temporaryDirectory, 'worker.lock');
+  let spawnCalled = false;
+
+  try {
+    fs.writeFileSync(
+      workerLockPath,
+      `${JSON.stringify({ pid: process.pid, startedAt: '2026-07-16T09:00:00.000Z' })}\n`,
+      'utf8',
+    );
+    const result = await startWorker({
+      spawn() {
+        spawnCalled = true;
+      },
+      startLockPath: path.join(temporaryDirectory, 'start.lock'),
+      stderrLogPath: path.join(temporaryDirectory, 'stderr.log'),
+      stdoutLogPath: path.join(temporaryDirectory, 'stdout.log'),
+      timeoutMs: 500,
+      workerLockPath,
+    });
+
+    assert.equal(result.started, false);
+    assert.equal(result.alreadyRunning, true);
+    assert.equal(spawnCalled, false);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('worker start 使用隐藏 detached 进程并重定向标准日志', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-spawn-'));
+  const workerLockPath = path.join(temporaryDirectory, 'worker.lock');
+  const workerScriptPath = path.join(temporaryDirectory, 'worker.cjs');
+  const stdoutLogPath = path.join(temporaryDirectory, 'stdout.log');
+  const stderrLogPath = path.join(temporaryDirectory, 'stderr.log');
+  let spawnCall;
+  let unrefCalled = false;
+
+  try {
+    const result = await startWorker({
+      nodePath: 'node-test.exe',
+      projectRoot: temporaryDirectory,
+      spawn(nodePath, args, spawnOptions) {
+        spawnCall = { args, nodePath, spawnOptions };
+        fs.writeFileSync(
+          workerLockPath,
+          `${JSON.stringify({ pid: process.pid, startedAt: '2026-07-16T09:00:00.000Z' })}\n`,
+          'utf8',
+        );
+        const child = new EventEmitter();
+        child.pid = process.pid;
+        child.unref = () => {
+          unrefCalled = true;
+        };
+        return child;
+      },
+      startLockPath: path.join(temporaryDirectory, 'start.lock'),
+      stderrLogPath,
+      stdoutLogPath,
+      timeoutMs: 500,
+      workerLockPath,
+      workerScriptPath,
+    });
+
+    assert.equal(result.started, true);
+    assert.equal(unrefCalled, true);
+    assert.equal(spawnCall.nodePath, 'node-test.exe');
+    assert.deepEqual(spawnCall.args, ['--no-warnings', workerScriptPath]);
+    assert.equal(spawnCall.spawnOptions.cwd, temporaryDirectory);
+    assert.equal(spawnCall.spawnOptions.detached, true);
+    assert.equal(spawnCall.spawnOptions.windowsHide, true);
+    assert.equal(spawnCall.spawnOptions.stdio[0], 'ignore');
+    assert.equal(Number.isInteger(spawnCall.spawnOptions.stdio[1]), true);
+    assert.equal(Number.isInteger(spawnCall.spawnOptions.stdio[2]), true);
+    assert.equal(fs.existsSync(stdoutLogPath), true);
+    assert.equal(fs.existsSync(stderrLogPath), true);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('Codex notify 读取所有目录的完成事件并绑定线程标题', () =>
+  withStore((store) => {
+    const config = makeConfig();
+    const result = processCodexNotification(
+      [
+        JSON.stringify({
+          cwd: 'E:\\任意目录\\未配置项目',
+          'input-messages': ['执行验证'],
+          'last-assistant-message': '最终摘要：校验已通过。',
+          'thread-id': 'thread-2',
+          'turn-id': 'turn-2',
+          type: 'agent-turn-complete',
+        }),
+      ],
+      {
+        config,
+        environment: { CODEX_WECHAT_EXECUTOR_TASK_ID: '42' },
+        resolveThreadTitle: () => '微信中继联调',
+        store,
+      },
+    );
+
+    assert.equal(result.inserted, true);
+    assert.equal(result.completion.final_message, '最终摘要：校验已通过。');
+    assert.equal(result.completion.project_id, 'thread:thread-2');
+    assert.equal(result.completion.project_name, '微信中继联调');
+    assert.equal(result.completion.executor_task_id, 42);
+  }));
+
+test('Codex notify 忽略没有侧栏标题的内部任务', () =>
+  withStore((store) => {
+    const result = processCodexNotification(
+      [
+        JSON.stringify({
+          cwd: 'E:\\内部任务',
+          'input-messages': ['内部提示词'],
+          'last-assistant-message': '内部结果',
+          'thread-id': 'internal-thread',
+          'turn-id': 'internal-turn',
+          type: 'agent-turn-complete',
+        }),
+      ],
+      { resolveThreadTitle: () => null, store },
+    );
+
+    assert.equal(result.ignored, true);
+    assert.equal(store.listQueuedCompletions().length, 0);
+  }));
+
+test('仅授权用户可以按线程名字回复并写入任务队列', () =>
+  withStore((store) => {
+    const config = makeConfig();
+    store.recordCompletion({
+      cwd: 'C:\\workspace\\sample-project',
+      finalMessage: '线程任务已完成。',
+      projectId: 'thread:thread-3',
+      projectName: '示例联调线程',
+      threadId: 'thread-3',
+      turnId: 'turn-3',
+    });
+    const denied = handleIncomingText({
+      config,
+      message: { text: '示例联调线程: 继续', userId: 'visitor' },
+      store,
+    });
+    const accepted = handleIncomingText({
+      config,
+      message: { text: '示例联调线程: 继续做下一步', userId: 'owner-1' },
+      store,
+    });
+
+    assert.equal(denied.reply, '当前微信收件箱未授权。');
+    assert.match(accepted.reply, /已收录 T-1 到「示例联调线程」/);
+    assert.equal(store.listTasks('thread:thread-3').length, 1);
+  }));
+
+test('未授权消息不持久化原文', () =>
+  withStore((store) => {
+    const denied = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '这段内容不应落库', userId: 'visitor' },
+      store,
+    });
+    const candidate = store.listUnauthorizedUsers()[0];
+
+    assert.equal(denied.reply, '当前微信收件箱未授权。');
+    assert.equal(candidate.user_id, 'visitor');
+    assert.equal(Object.hasOwn(candidate, 'last_message'), false);
+  }));
+
+test('线程名字可直接关联下一步', () =>
+  withStore((store) => {
+    const completion = store.recordCompletion({
+      cwd: 'E:\\任意目录',
+      finalMessage: '本轮任务已完成。',
+      projectId: 'thread:thread-4',
+      projectName: '当前微信中继',
+      threadId: 'thread-4',
+      turnId: 'turn-4',
+    }).completion;
+    const accepted = handleIncomingText({
+      config: makeConfig(),
+      message: { text: '当前微信中继: 继续下一步', userId: 'owner-1' },
+      store,
+    });
+
+    assert.match(accepted.reply, /已收录 T-1 到「当前微信中继」/);
+    assert.equal(store.listTasks('thread:thread-4').length, 1);
+  }));
+
+test('优先读取 Codex 本机索引里的最新线程标题', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-thread-title-'));
+  const indexPath = path.join(temporaryDirectory, 'session_index.jsonl');
+
+  try {
+    fs.writeFileSync(
+      indexPath,
+      [
+        JSON.stringify({ id: 'thread-5', thread_name: '旧标题', updated_at: '2026-07-16T00:00:00.000Z' }),
+        JSON.stringify({ id: 'thread-5', thread_name: '最新标题', updated_at: '2026-07-15T00:00:00.000Z' }),
+        '{"id":"thread-5"',
+      ].join('\n'),
+      'utf8',
+    );
+
+    assert.equal(readThreadTitle('thread-5', indexPath), '最新标题');
+    assert.equal(
+      resolveThreadTitle({
+        cwd: 'E:\\workspace\\示例',
+        inputMessages: ['回退标题'],
+        threadId: 'thread-5',
+        sessionIndexPath: indexPath,
+      }),
+      '最新标题',
+    );
+    assert.equal(resolveThreadTitle({ threadId: 'thread-6', sessionIndexPath: indexPath }), null);
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('微信 worker 同时只能启动一个实例', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-lock-'));
+  const lockPath = path.join(temporaryDirectory, 'worker.lock');
+  const release = acquireWorkerLock(lockPath);
+
+  try {
+    assert.throws(() => acquireWorkerLock(lockPath), /已经运行/);
+  } finally {
+    release();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('微信登录二维码生成有效 PNG', () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-qr-'));
+  const outputPath = path.join(temporaryDirectory, 'login.png');
+
+  try {
+    writeLoginQrPng('https://example.com/login', outputPath);
+    assert.deepEqual(fs.readFileSync(outputPath).subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  } finally {
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('二维码状态轮询使用更长超时，其他 GET 保持原行为', async () => {
+  let fallbackCalled = false;
+  let requestOptions;
+  const bot = {
+    http: {
+      async apiGet() {
+        fallbackCalled = true;
+        return 'fallback';
+      },
+      async request(options) {
+        requestOptions = options;
+        return { data: 'long-poll' };
+      },
+    },
+  };
+
+  extendQrStatusTimeout(bot);
+
+  const longPoll = await bot.http.apiGet(
+    'https://ilinkai.weixin.qq.com/',
+    '/ilink/bot/get_qrcode_status?qrcode=abc',
+    { Header: 'value' },
+  );
+  const fallback = await bot.http.apiGet('https://ilinkai.weixin.qq.com/', '/other', {});
+
+  assert.equal(longPoll, 'long-poll');
+  assert.equal(requestOptions.timeoutMs, 45_000);
+  assert.equal(requestOptions.method, 'GET');
+  assert.equal(fallback, 'fallback');
+  assert.equal(fallbackCalled, true);
+});
+
+test('二维码状态临时失败时保持当前登录流程', async () => {
+  const bot = {
+    api: {
+      async pollQrStatus() {
+        throw new Error('temporary timeout');
+      },
+    },
+  };
+
+  keepQrLoginAlive(bot);
+  const result = await bot.api.pollQrStatus('https://ilinkai.weixin.qq.com', 'qr-code');
+
+  assert.deepEqual(result, { status: 'wait' });
+});
+
+test('长摘要从失败分片继续推送，不重发已确认分片', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-relay-'));
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+  const config = normalizeConfig({
+    completionCharsPerMessage: 500,
+    ownerUserIds: ['owner-1'],
+    projects: [],
+  });
+  const completion = store.recordCompletion({
+    cwd: 'C:\\workspace\\sample-project',
+    finalMessage: '摘要'.repeat(700),
+    projectId: 'sample',
+    projectName: '示例项目',
+    threadId: 'thread-3',
+    turnId: 'turn-3',
+  }).completion;
+  let firstAttemptCalls = 0;
+
+  try {
+    await deliverQueuedCompletions(
+      {
+        async send() {
+          firstAttemptCalls += 1;
+
+          if (firstAttemptCalls === 2) {
+            throw new Error('模拟第二分片失败');
+          }
+        },
+      },
+      store,
+      config,
+    );
+
+    const paused = store.getCompletion(completion.completion_id);
+    assert.equal(paused.status, 'queued');
+    assert.equal(paused.delivery_cursor, 1);
+
+    let retryCalls = 0;
+    await deliverQueuedCompletions(
+      {
+        async send() {
+          retryCalls += 1;
+        },
+      },
+      store,
+      config,
+    );
+
+    const sent = store.getCompletion(completion.completion_id);
+    assert.equal(sent.status, 'sent');
+    assert.ok(retryCalls > 0);
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('上下文失效时停止本轮队列并触发失败回调', async () => {
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-wechat-relay-'));
+  const store = createStore(path.join(temporaryDirectory, 'relay.sqlite'));
+  const config = makeConfig();
+  const first = store.recordCompletion({
+    cwd: 'E:\\workspace\\first',
+    finalMessage: '第一条完成摘要。',
+    projectId: 'thread:first',
+    projectName: '第一条线程',
+    threadId: 'first',
+    turnId: 'first-turn',
+  }).completion;
+  store.recordCompletion({
+    cwd: 'E:\\workspace\\second',
+    finalMessage: '第二条完成摘要。',
+    projectId: 'thread:second',
+    projectName: '第二条线程',
+    threadId: 'second',
+    turnId: 'second-turn',
+  });
+  const sendAttempts = [];
+  const failures = [];
+
+  try {
+    await deliverQueuedCompletions(
+      {
+        async send(userId, message) {
+          sendAttempts.push({ message, userId });
+          throw new Error('API error ret=-2 errcode=undefined');
+        },
+      },
+      store,
+      config,
+      {
+        onFailure(error, completion) {
+          failures.push({ completion, error });
+        },
+      },
+    );
+
+    assert.equal(sendAttempts.length, 1);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].completion.completion_id, first.completion_id);
+    assert.match(failures[0].error.message, /ret=-2/);
+    assert.equal(store.getCompletion(first.completion_id).attempt_count, 1);
+    assert.equal(store.listQueuedCompletions().length, 2);
+  } finally {
+    store.close();
+    fs.rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test('识别 SDK 结构化上下文失效错误', () => {
+  assert.equal(isExpiredContextTokenError({ errcode: -2 }), true);
+  assert.equal(isExpiredContextTokenError({ payload: { ret: -2 } }), true);
+  assert.equal(isExpiredContextTokenError({ payload: { errcode: -2 } }), true);
+  assert.equal(isExpiredContextTokenError(new Error('API error ret=-2 errcode=undefined')), true);
+  assert.equal(isExpiredContextTokenError({ errcode: -14, payload: { ret: 0 } }), false);
+});
+
+test('仅 owner 文字消息的原始 context_token 可恢复推送', () => {
+  const config = makeConfig();
+  const ownerMessage = {
+    raw: { context_token: 'fresh-token' },
+    type: 'text',
+    userId: 'owner-1',
+  };
+
+  assert.equal(isFreshOwnerContextMessage(ownerMessage, config), true);
+  assert.equal(
+    isFreshOwnerContextMessage({ ...ownerMessage, userId: 'visitor' }, config),
+    false,
+  );
+  assert.equal(
+    isFreshOwnerContextMessage({ ...ownerMessage, raw: { context_token: '  ' } }, config),
+    false,
+  );
+  assert.equal(
+    isFreshOwnerContextMessage({ ...ownerMessage, raw: {} }, config),
+    false,
+  );
+  assert.equal(
+    isFreshOwnerContextMessage({ ...ownerMessage, type: 'image' }, config),
+    false,
+  );
+});
+
+test('旧发送失败期间收到新 owner 上下文会在失败后重新投递', async () => {
+  const config = makeConfig();
+  const deliveryAttempts = [];
+  let failFirstDelivery;
+  const deliveryLoop = createCompletionDeliveryLoop({
+    async deliverOnce(callbacks) {
+      deliveryAttempts.push(callbacks);
+
+      if (deliveryAttempts.length === 1) {
+        await new Promise((resolve) => {
+          failFirstDelivery = () => {
+            callbacks.onFailure({ errcode: -2, payload: { ret: -2 } }, { completion_id: 1 });
+            resolve();
+          };
+        });
+      }
+
+      return 0;
+    },
+  });
+
+  const initialDelivery = deliveryLoop.deliver();
+  assert.equal(typeof failFirstDelivery, 'function');
+  assert.equal(
+    deliveryLoop.acceptFreshContext(
+      {
+        raw: { context_token: 'new-owner-token' },
+        type: 'text',
+        userId: 'owner-1',
+      },
+      config,
+    ),
+    true,
+  );
+  const resumedDelivery = deliveryLoop.deliver({ rerunIfBusy: true });
+
+  failFirstDelivery();
+  await Promise.all([initialDelivery, resumedDelivery]);
+
+  assert.equal(deliveryAttempts.length, 2);
+  assert.equal(deliveryLoop.waitingForFreshContext, false);
+});

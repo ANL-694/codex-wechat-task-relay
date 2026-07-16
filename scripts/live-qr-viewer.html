@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>微信登录二维码</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    }
+
+    body {
+      align-items: center;
+      background: #f3f6fb;
+      color: #162033;
+      display: flex;
+      justify-content: center;
+      margin: 0;
+      min-height: 100vh;
+    }
+
+    main {
+      background: #ffffff;
+      border-radius: 20px;
+      box-shadow: 0 18px 55px rgb(25 45 90 / 14%);
+      box-sizing: border-box;
+      max-width: 720px;
+      padding: 32px;
+      text-align: center;
+      width: min(92vw, 720px);
+    }
+
+    h1 {
+      font-size: 28px;
+      margin: 0 0 10px;
+    }
+
+    #status {
+      color: #52637d;
+      font-size: 15px;
+      margin: 0 0 22px;
+    }
+
+    #qr {
+      display: block;
+      height: min(72vw, 560px);
+      image-rendering: pixelated;
+      margin: 0 auto;
+      max-height: 560px;
+      max-width: 100%;
+      width: min(72vw, 560px);
+    }
+
+    .hint {
+      color: #687895;
+      font-size: 14px;
+      line-height: 1.7;
+      margin: 22px 0 0;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>微信登录二维码</h1>
+    <p id="status">正在读取后台实时二维码…</p>
+    <img id="qr" alt="微信登录二维码">
+    <p class="hint">此页面每秒读取一次当前二维码。请只扫描本窗口当前显示的码；登录成功后可关闭此窗口。</p>
+  </main>
+  <script>
+    const qr = document.getElementById('qr');
+    const status = document.getElementById('status');
+
+    function refreshQr() {
+      const now = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      qr.src = `../data/wechat-login-qr.png?refresh=${Date.now()}`;
+      status.textContent = `正在显示后台当前二维码（页面刷新：${now}）`;
+    }
+
+    refreshQr();
+    window.setInterval(refreshQr, 1000);
+  </script>
+</body>
+</html>
