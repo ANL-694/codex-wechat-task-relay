@@ -34,7 +34,7 @@
     "test": "node --no-warnings --test"
   },
   "dependencies": {
-    "@wechatbot/wechatbot": "2.2.0",
+    "@wechatbot/wechatbot": "2.4.0",
     "qrcode-terminal": "0.12.0"
   }
 }
